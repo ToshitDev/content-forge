@@ -16,6 +16,7 @@ from src.poster_render import (
     ANTON_FONT_PATH,
     BALOO2_FONT_PATH,
     BEBAS_NEUE_FONT_PATH,
+    DIVIDER_THICKNESS,
     INTER_FONT_PATH,
     MIN_CONTRAST_RATIO,
     MONTSERRAT_FONT_PATH,
@@ -24,9 +25,12 @@ from src.poster_render import (
     PLAYFAIR_FONT_PATH,
     VARIANT_LABELS,
     _contrast_ratio,
+    _draw_divider,
+    _draw_text_scrim,
     _extract_hex,
     _resolve_text_color,
     _split_long_word,
+    _text_block_bbox,
     _wrap_text,
     render_poster,
     render_poster_variants,
@@ -449,3 +453,193 @@ def test_render_poster_variants_respects_contrast_safety_check(tmp_path):
     # to pure black/white — same guarantee _resolve_text_color already
     # gives a normal single-poster render — leaving no contrast warning.
     assert minimal_variant.result.contrast_warning is None
+
+
+def test_text_block_bbox_is_tight_to_the_widest_line_not_full_canvas_width():
+    """The scrim's bounding box must hug the actual rendered text (the
+    widest line sets its width), not span the full canvas — otherwise
+    the scrim would look like a banner rather than a tight panel."""
+    image = Image.new("RGB", (10, 10))
+    from PIL import ImageDraw, ImageFont
+
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=20)
+
+    left, top, right, bottom = _text_block_bbox(
+        draw, ["hello", "hi"], font, canvas_width=400, top_y=50, block_height=60
+    )
+
+    hello_width = draw.textbbox((0, 0), "hello", font=font)[2]
+    assert right - left == hello_width, "box width must match the WIDEST line, not the canvas"
+    assert right - left < 400, "box must be tight, not full canvas width"
+    # Horizontally centered on the canvas.
+    assert left == (400 - hello_width) // 2
+    assert (top, bottom) == (50, 110)
+
+
+def test_render_poster_draws_a_scrim_behind_text_when_enabled(tmp_path):
+    """use_text_scrim=True must visibly change pixels behind the text
+    compared to use_text_scrim=False — a scrim that isn't actually drawn
+    would render byte-identical output."""
+    on_path = tmp_path / "scrim_on.png"
+    off_path = tmp_path / "scrim_off.png"
+
+    render_poster(SAMPLE_SPEC, str(on_path), size=(1080, 1350), use_text_scrim=True)
+    render_poster(SAMPLE_SPEC, str(off_path), size=(1080, 1350), use_text_scrim=False)
+
+    with Image.open(on_path) as on_image, Image.open(off_path) as off_image:
+        from PIL import ImageChops
+
+        diff = ImageChops.difference(on_image.convert("RGB"), off_image.convert("RGB"))
+        assert diff.getbbox() is not None, "scrim must change rendered pixels"
+
+
+def test_render_poster_skips_the_scrim_when_disabled(tmp_path):
+    """use_text_scrim=False must render successfully with no scrim panel
+    — checked directly against _draw_text_scrim never running via a spy,
+    rather than inferring it from pixels."""
+    output_path = tmp_path / "poster.png"
+
+    with patch(
+        "src.poster_render._draw_text_scrim", wraps=poster_render._draw_text_scrim
+    ) as mock_scrim:
+        render_poster(SAMPLE_SPEC, str(output_path), size=(1080, 1350), use_text_scrim=False)
+
+    mock_scrim.assert_not_called()
+
+
+def test_render_poster_draws_two_scrims_when_enabled(tmp_path):
+    """Headline and subtext scrims are independent — both must be drawn
+    (not just one), since they can need different widths/positions."""
+    output_path = tmp_path / "poster.png"
+
+    with patch(
+        "src.poster_render._draw_text_scrim", wraps=poster_render._draw_text_scrim
+    ) as mock_scrim:
+        render_poster(SAMPLE_SPEC, str(output_path), size=(1080, 1350), use_text_scrim=True)
+
+    assert mock_scrim.call_count == 2
+
+
+def test_draw_text_scrim_blends_background_hex_at_reduced_opacity():
+    """The scrim pixel must be a BLEND of the background color and
+    whatever was underneath — not the pure background color (that would
+    mean full opacity, contradicting the 55-65% alpha spec) and not the
+    original color unchanged (that would mean nothing was drawn)."""
+    size = (400, 300)
+    base = Image.new("RGB", size, (255, 255, 255))
+    box = (150, 100, 250, 150)
+
+    result = _draw_text_scrim(base, box, "#336655", size)
+
+    center_pixel = result.getpixel((200, 125))
+    assert center_pixel != (255, 255, 255), "scrim must actually change the pixel"
+    assert center_pixel != (0x33, 0x66, 0x55), "scrim must be translucent, not fully opaque"
+
+    # Well outside the padded box, pixels must be untouched.
+    assert result.getpixel((10, 10)) == (255, 255, 255)
+
+
+def test_draw_text_scrim_pads_and_clamps_to_the_canvas():
+    """A box near the canvas edge must not push the scrim off-canvas —
+    padding is clamped, not just added unconditionally."""
+    size = (200, 200)
+    base = Image.new("RGB", size, (255, 255, 255))
+    # A box whose padded extent would go negative/over the edge on
+    # every side.
+    box = (5, 5, 195, 195)
+
+    result = _draw_text_scrim(base, box, "#336655", size)
+    assert result.size == size
+
+
+def test_draw_divider_crisp_when_not_softened():
+    """Procedural-background path (soften=False): the divider pixel must
+    be the EXACT accent color with no blending, and a pixel outside the
+    line's thickness must be completely untouched — a hard, solid line."""
+    size = (200, 100)
+    y = 50
+
+    result = _draw_divider(Image.new("RGB", size, (255, 255, 255)), size, y, "#336655", soften=False)
+
+    x_center = size[0] // 2
+    y_center = int(y + DIVIDER_THICKNESS / 2)
+    assert result.getpixel((x_center, y_center)) == (0x33, 0x66, 0x55)
+    assert result.getpixel((x_center, y_center - 4)) == (255, 255, 255)
+
+
+def test_draw_divider_softened_blurs_and_reduces_opacity():
+    """AI-background path (soften=True): the divider must differ from
+    the crisp version in both ways the task asks for — reduced opacity
+    at the line's center (not the pure accent color) AND blur bleed
+    beyond the line's nominal thickness (a pixel that stays pure white
+    in the crisp version picks up color in the softened one)."""
+    size = (200, 100)
+    y = 50
+
+    crisp = _draw_divider(Image.new("RGB", size, (255, 255, 255)), size, y, "#336655", soften=False)
+    soft = _draw_divider(Image.new("RGB", size, (255, 255, 255)), size, y, "#336655", soften=True)
+
+    x_center = size[0] // 2
+    y_center = int(y + DIVIDER_THICKNESS / 2)
+
+    assert soft.getpixel((x_center, y_center)) != crisp.getpixel((x_center, y_center))
+
+    bleed_point = (x_center, y_center - 4)
+    assert crisp.getpixel(bleed_point) == (255, 255, 255)
+    assert soft.getpixel(bleed_point) != (255, 255, 255)
+
+
+def test_draw_divider_not_softened_returns_the_same_image_object():
+    """soften=False must not pay for any overlay/compositing — it draws
+    directly onto and returns the SAME image object, not a new one."""
+    size = (200, 100)
+    image = Image.new("RGB", size, (255, 255, 255))
+
+    result = _draw_divider(image, size, 50, "#336655", soften=False)
+
+    assert result is image
+
+
+def test_render_poster_wires_ai_background_flag_to_divider_softening(tmp_path):
+    """render_poster must call _draw_divider with soften=True exactly
+    when use_ai_background=True, and soften=False otherwise. Checked via
+    the actual call argument rather than comparing rendered pixels
+    between an AI and a procedural poster — those also differ in their
+    background CONTENT, which would conflate "different background" with
+    "different divider treatment" and prove the wrong thing.
+    """
+    style_kit = StyleOutput(
+        colors=["warm terracotta (#C97C5D)"],
+        font_mood="bold",
+        layout_tendency="dense, edge-to-edge",
+        vibe="energetic",
+    )
+
+    def fake_ai_background(*args, **kwargs):
+        import io
+
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 64), (200, 100, 50)).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    with (
+        patch("src.poster_render.generate_ai_background", side_effect=fake_ai_background),
+        patch(
+            "src.poster_render._draw_divider", wraps=poster_render._draw_divider
+        ) as mock_divider,
+    ):
+        render_poster(
+            SAMPLE_SPEC, str(tmp_path / "ai.png"), size=(400, 500), style_kit=style_kit,
+            use_ai_background=True, use_text_scrim=False,
+        )
+    assert mock_divider.call_args.kwargs["soften"] is True
+
+    with patch(
+        "src.poster_render._draw_divider", wraps=poster_render._draw_divider
+    ) as mock_divider:
+        render_poster(
+            SAMPLE_SPEC, str(tmp_path / "procedural.png"), size=(400, 500), style_kit=style_kit,
+            use_ai_background=False, use_text_scrim=False,
+        )
+    assert mock_divider.call_args.kwargs["soften"] is False
