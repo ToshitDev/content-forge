@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from xml.sax.saxutils import escape as _escape_xml
 
-from PIL import Image, ImageColor, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 from src.models import PosterOutput, StyleOutput
 from src.poster_background import generate_accent_element, generate_ai_background
@@ -138,6 +138,26 @@ CORNER_BASE_OPACITY = 0.35  # brighter than the grid — there are only 8 short 
 BORDER_INSET_RATIO = 0.025
 BORDER_THICKNESS = 3
 
+# Semi-transparent panel behind each text block (headline/subtext, each
+# independently — see _draw_text_scrim / _text_block_bbox / render_poster's
+# use_text_scrim parameter). Deliberately FIXED pixel values, not a
+# canvas-size ratio like most other measurements in this module
+# (MARGIN_RATIO, GRID_SPACING_RATIO, ...) — a scrim's padding is about
+# giving the text itself breathing room, which reads correctly at a fixed
+# pixel size regardless of canvas size, the same reasoning DIVIDER_THICKNESS
+# already uses for "a hairline stays a hairline".
+SCRIM_PADDING = 24  # px around the text's own tight bounding box, within the requested 20-30px
+SCRIM_CORNER_RADIUS = 18  # px
+SCRIM_ALPHA_RATIO = 0.6  # 60% opacity, within the requested 55-65% range
+
+# Divider softening on AI-generated (photographic/textured) backgrounds
+# only — see _draw_divider's `soften` parameter. A fully opaque, perfectly
+# crisp vector line reads as an obviously synthetic overlay dropped onto a
+# photo; the procedural gradient path keeps the original crisp/solid line,
+# where a hard edge already reads cleanly.
+DIVIDER_SOFT_ALPHA_RATIO = 0.75  # 75% opacity, within the requested 70-80% range
+DIVIDER_BLUR_RADIUS = 1.5  # px Gaussian blur, within the requested ~1-2px range
+
 # Decorative AI-generated accent elements (badge/icon/corner flourish/
 # geometric shape) — a separate, optional, separately-toggled layer from
 # the AI background. Sized and inset so they land in the canvas corners,
@@ -225,6 +245,7 @@ def render_poster(
     assets: PosterAssets | None = None,
     headline_font_path: Path | None = None,
     lock_colors: bool = False,
+    use_text_scrim: bool = True,
 ) -> PosterRenderResult:
     """Render `spec` to a PNG and a companion SVG.
 
@@ -288,6 +309,14 @@ def render_poster(
             colors (e.g. via color pickers in the UI) rather than using
             the Poster Agent's originals — see _resolve_text_color for
             what this changes about contrast auto-correction.
+        use_text_scrim: If True (default), draw a semi-transparent
+            rounded panel (background_hex at SCRIM_ALPHA_RATIO opacity)
+            behind the headline and behind the subtext, independently
+            sized to each block's own actual rendered text — see
+            _draw_text_scrim. Makes text read cleanly against a busy AI
+            background or texture; a flat procedural gradient already
+            has clean contrast on its own, so this is safe to turn off
+            there if a caller wants the plainer look.
 
     Returns:
         A PosterRenderResult — png_path, svg_path, the resolved assets
@@ -340,17 +369,47 @@ def render_poster(
     divider_y = headline_top + headline_block_height + gap
     subtext_top = divider_y + DIVIDER_THICKNESS + gap
 
+    # Tight bounding boxes for the ACTUAL rendered text (widest line x
+    # measured block height) — used only to size the scrims below, kept
+    # independent of the full-width boxes used for contrast sampling
+    # just after, so this doesn't change any already-tested contrast
+    # behavior.
+    headline_scrim_box = _text_block_bbox(
+        draw, headline_lines, headline_font, width, headline_top, headline_block_height
+    )
+    subtext_scrim_box = _text_block_bbox(
+        draw, subtext_lines, subtext_font, width, subtext_top, subtext_block_height
+    )
+
     # Contrast is checked (and, if unlocked, auto-corrected) against
-    # each region's actual background pixels BEFORE that text is drawn —
-    # sampling after would just measure the text ink itself.
+    # each region's actual background pixels BEFORE that text (or its
+    # scrim) is drawn — sampling after would just measure the scrim/text
+    # ink itself.
     headline_box = (0, headline_top, width, headline_top + max(headline_block_height, 1))
     text_hex, headline_warning = _resolve_text_color(image, headline_box, text_hex, lock_colors)
+
+    # Scrims are drawn BEFORE their text so the text renders cleanly on
+    # top — each draw returns a NEW composited image (alpha blending
+    # can't happen on the old one in place), so `draw` is rebound to it
+    # before anything else is drawn.
+    if use_text_scrim:
+        image = _draw_text_scrim(image, headline_scrim_box, background_hex, size)
+        draw = ImageDraw.Draw(image)
     _draw_centered_lines(draw, headline_lines, headline_font, text_hex, width, headline_top)
 
-    _draw_divider(draw, width, divider_y, accent_hex)
+    # Softened (blurred + reduced opacity) on an AI-generated background,
+    # where a perfectly crisp vector line reads as an obviously synthetic
+    # overlay on a photo; left crisp/solid on the procedural gradient,
+    # where a hard line already reads cleanly — see _draw_divider.
+    image = _draw_divider(image, size, divider_y, accent_hex, soften=use_ai_background)
+    draw = ImageDraw.Draw(image)
 
     subtext_box = (0, subtext_top, width, subtext_top + max(subtext_block_height, 1))
     accent_hex, subtext_warning = _resolve_text_color(image, subtext_box, accent_hex, lock_colors)
+
+    if use_text_scrim:
+        image = _draw_text_scrim(image, subtext_scrim_box, background_hex, size)
+        draw = ImageDraw.Draw(image)
     _draw_centered_lines(draw, subtext_lines, subtext_font, accent_hex, width, subtext_top)
 
     _draw_border(draw, size, accent_hex)
@@ -376,6 +435,10 @@ def render_poster(
             texture_style,
             intensity,
             accent_images,
+            use_text_scrim,
+            headline_scrim_box,
+            subtext_scrim_box,
+            use_ai_background,
         )
     )
 
@@ -526,6 +589,7 @@ def render_poster_variants(
     reference_image_bytes: bytes | None = None,
     use_accent_elements: bool = False,
     assets: PosterAssets | None = None,
+    use_text_scrim: bool = True,
 ) -> list[PosterVariant]:
     """Render 3 distinct text treatments of `spec` over ONE shared
     background/accent set — see the module section header above for the
@@ -585,6 +649,7 @@ def render_poster_variants(
             use_accent_elements=use_accent_elements,
             assets=shared_assets,
             headline_font_path=font_path,
+            use_text_scrim=use_text_scrim,
         )
         variants.append(
             PosterVariant(label=label, spec=variant_spec, font_path=font_path, result=result)
@@ -951,6 +1016,71 @@ def _draw_border(draw: ImageDraw.ImageDraw, size: tuple[int, int], accent_hex: s
     )
 
 
+def _text_block_bbox(
+    draw: ImageDraw.ImageDraw,
+    lines: list[str],
+    font: Font,
+    canvas_width: int,
+    top_y: int,
+    block_height: int,
+) -> tuple[int, int, int, int]:
+    """The tight bounding box (left, top, right, bottom) `lines` will
+    actually occupy when centered and drawn by _draw_centered_lines —
+    the WIDEST line sets the box's width, `block_height` (already
+    measured by _measure_lines_height) sets its height.
+
+    Used only to size the text scrim (_draw_text_scrim) to the real
+    rendered text rather than a full-canvas-width strip, so the scrim
+    reads as a tight panel hugging the words instead of a banner across
+    the whole poster — kept deliberately separate from the full-width
+    boxes render_poster() uses for contrast sampling, so this doesn't
+    change any already-tested contrast behavior.
+    """
+    max_line_width = max((_text_width(draw, line, font) for line in lines), default=0)
+    left = int((canvas_width - max_line_width) / 2)
+    right = left + max_line_width
+    return (left, top_y, right, top_y + block_height)
+
+
+def _draw_text_scrim(
+    image: Image.Image,
+    box: tuple[int, int, int, int],
+    background_hex: str,
+    canvas_size: tuple[int, int],
+) -> Image.Image:
+    """Draw a semi-transparent rounded rectangle behind a text block.
+
+    Uses `background_hex` — the poster's OWN background color, not pure
+    black — at SCRIM_ALPHA_RATIO opacity, so the scrim stays visually
+    connected to the poster's palette instead of reading as a slapped-on
+    box. Sized to `box` (the text's own tight bounding box — see
+    _text_block_bbox) plus SCRIM_PADDING on every side, clamped to the
+    canvas edges so it never draws off-poster.
+
+    Same overlay + alpha_composite pattern as _apply_texture/_draw_divider
+    — Pillow's plain ImageDraw doesn't blend a partial-alpha fill against
+    whatever's already there, an overlay does.
+
+    Returns a NEW Image (alpha_composite always returns one) — the
+    caller must rebind its `draw` object to it before drawing anything
+    else, the same rule _apply_texture's callers already follow.
+    """
+    width, height = canvas_size
+    left, top, right, bottom = box
+    left = max(0, left - SCRIM_PADDING)
+    top = max(0, top - SCRIM_PADDING)
+    right = min(width, right + SCRIM_PADDING)
+    bottom = min(height, bottom + SCRIM_PADDING)
+
+    overlay = Image.new("RGBA", canvas_size, (0, 0, 0, 0))
+    r, g, b = ImageColor.getrgb(background_hex)[:3]
+    alpha = int(255 * SCRIM_ALPHA_RATIO)
+    ImageDraw.Draw(overlay).rounded_rectangle(
+        [(left, top), (right, bottom)], radius=SCRIM_CORNER_RADIUS, fill=(r, g, b, alpha)
+    )
+    return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+
+
 def _block_anchor(layout_text: str) -> str:
     """Decide where the combined headline+divider+subtext block sits
     vertically ("top", "center", or "bottom"), from the Poster Agent's
@@ -988,16 +1118,51 @@ def _block_top_y(layout_text: str, height: int, block_height: int) -> int:
     return int((height - block_height) / 2)
 
 
-def _draw_divider(draw: ImageDraw.ImageDraw, canvas_width: int, y: int, color_hex: str) -> None:
+def _draw_divider(
+    image: Image.Image, size: tuple[int, int], y: int, color_hex: str, soften: bool
+) -> Image.Image:
     """A thin horizontal accent-colored rule between headline and
     subtext, so the gap between them reads as an intentional design
     element rather than dead space, even when the block leaves some
-    breathing room above or below it."""
-    line_length = int(canvas_width * DIVIDER_WIDTH_RATIO)
-    x_start = (canvas_width - line_length) / 2
+    breathing room above or below it.
+
+    `soften` (render_poster passes use_ai_background): a fully opaque,
+    perfectly crisp vector line reads as an obviously synthetic overlay
+    dropped onto a photographic/textured AI background, so when True
+    this instead draws the line at DIVIDER_SOFT_ALPHA_RATIO opacity on a
+    separate overlay and applies a light Gaussian blur
+    (DIVIDER_BLUR_RADIUS) before compositing it in — same
+    overlay + alpha_composite pattern as _apply_texture/_draw_text_scrim,
+    since a soft/blurred edge needs real alpha blending, not Pillow's
+    flat ImageDraw fill. False (the procedural gradient path) draws the
+    exact same crisp, fully opaque line as before — a hard line already
+    reads cleanly there.
+
+    Returns a NEW Image when `soften` is True (alpha_composite always
+    returns one) — the caller must rebind its `draw` object to it
+    afterward. Returns `image` itself, unchanged, when `soften` is
+    False, so a non-AI-background render pays no extra compositing cost.
+    """
+    width = size[0]
+    line_length = int(width * DIVIDER_WIDTH_RATIO)
+    x_start = (width - line_length) / 2
     x_end = x_start + line_length
     y_center = y + DIVIDER_THICKNESS / 2
-    draw.line([(x_start, y_center), (x_end, y_center)], fill=color_hex, width=DIVIDER_THICKNESS)
+
+    if not soften:
+        ImageDraw.Draw(image).line(
+            [(x_start, y_center), (x_end, y_center)], fill=color_hex, width=DIVIDER_THICKNESS
+        )
+        return image
+
+    overlay = Image.new("RGBA", size, (0, 0, 0, 0))
+    r, g, b = ImageColor.getrgb(color_hex)[:3]
+    alpha = int(255 * DIVIDER_SOFT_ALPHA_RATIO)
+    ImageDraw.Draw(overlay).line(
+        [(x_start, y_center), (x_end, y_center)], fill=(r, g, b, alpha), width=DIVIDER_THICKNESS
+    )
+    overlay = overlay.filter(ImageFilter.GaussianBlur(radius=DIVIDER_BLUR_RADIUS))
+    return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
 def _load_font(path: Path, size: int, bold: bool = False) -> Font:
@@ -1212,6 +1377,10 @@ def _build_svg(
     texture_style: str,
     intensity: float,
     accent_images: list[Image.Image],
+    use_text_scrim: bool,
+    headline_scrim_box: tuple[int, int, int, int],
+    subtext_scrim_box: tuple[int, int, int, int],
+    soften_divider: bool,
 ) -> str:
     """Render the same poster as a simple, hand-editable SVG.
 
@@ -1224,25 +1393,34 @@ def _build_svg(
     for that case, same as when there's no AI background at all. Accent
     elements ARE embedded (base64 data-URI <image>s) since they're small
     and keeping them out would leave the SVG visibly incomplete next to
-    the PNG.
+    the PNG. Same for the text scrims (_build_scrim_svg) and the
+    divider's blur/opacity softening (_build_divider_svg) — both mirror
+    what _draw_text_scrim/_draw_divider draw onto the PNG.
     """
     width, height = size
     headline_tspans = _build_tspans(headline_lines, width / 2, headline_size)
     subtext_tspans = _build_tspans(subtext_lines, width / 2, subtext_size)
-    divider_half_width = width * DIVIDER_WIDTH_RATIO / 2
     texture_svg = _build_texture_svg(size, accent_hex, texture_style, intensity)
     border_svg = _build_border_svg(size, accent_hex)
     accents_svg = _build_accents_svg(size, accent_images)
+    divider_svg = _build_divider_svg(width, divider_y, accent_hex, soften_divider)
+    headline_scrim_svg = (
+        _build_scrim_svg(headline_scrim_box, background_hex, size) if use_text_scrim else ""
+    )
+    subtext_scrim_svg = (
+        _build_scrim_svg(subtext_scrim_box, background_hex, size) if use_text_scrim else ""
+    )
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
   <rect width="{width}" height="{height}" fill="{background_hex}" />
   {texture_svg}
   {accents_svg}
+  {headline_scrim_svg}
   <text x="{width / 2}" y="{headline_top + headline_size}" text-anchor="middle" \
 font-family="DejaVu Sans, sans-serif" font-weight="bold" font-size="{headline_size}" \
 fill="{text_hex}">{headline_tspans}</text>
-  <line x1="{width / 2 - divider_half_width}" y1="{divider_y}" x2="{width / 2 + divider_half_width}" \
-y2="{divider_y}" stroke="{accent_hex}" stroke-width="{DIVIDER_THICKNESS}" />
+  {divider_svg}
+  {subtext_scrim_svg}
   <text x="{width / 2}" y="{subtext_top + subtext_size}" text-anchor="middle" \
 font-family="DejaVu Sans, sans-serif" font-size="{subtext_size}" \
 fill="{accent_hex}">{subtext_tspans}</text>
@@ -1338,4 +1516,47 @@ def _build_border_svg(size: tuple[int, int], accent_hex: str) -> str:
         f'<rect x="{inset}" y="{inset}" width="{width - 2 * inset}" '
         f'height="{height - 2 * inset}" fill="none" stroke="{accent_hex}" '
         f'stroke-width="{BORDER_THICKNESS}" />'
+    )
+
+
+def _build_scrim_svg(
+    box: tuple[int, int, int, int], background_hex: str, canvas_size: tuple[int, int]
+) -> str:
+    """SVG markup for the same semi-transparent rounded-rect scrim
+    _draw_text_scrim draws onto the PNG behind a text block — same
+    padding/corner-radius/opacity constants and edge-clamping, so the
+    SVG isn't a stripped-down copy of the PNG."""
+    width, height = canvas_size
+    left, top, right, bottom = box
+    left = max(0, left - SCRIM_PADDING)
+    top = max(0, top - SCRIM_PADDING)
+    right = min(width, right + SCRIM_PADDING)
+    bottom = min(height, bottom + SCRIM_PADDING)
+    return (
+        f'<rect x="{left}" y="{top}" width="{right - left}" height="{bottom - top}" '
+        f'rx="{SCRIM_CORNER_RADIUS}" ry="{SCRIM_CORNER_RADIUS}" fill="{background_hex}" '
+        f'fill-opacity="{SCRIM_ALPHA_RATIO}" />'
+    )
+
+
+def _build_divider_svg(canvas_width: int, y: int, accent_hex: str, soften: bool) -> str:
+    """SVG markup for the same divider line _draw_divider draws onto the
+    PNG: a crisp, fully opaque <line> normally, or (when `soften` —
+    render_poster passes use_ai_background) a reduced-opacity line
+    wrapped in an <feGaussianBlur> filter, mirroring the PNG's softened
+    treatment for AI-generated/textured backgrounds."""
+    line_length = canvas_width * DIVIDER_WIDTH_RATIO
+    x_start = (canvas_width - line_length) / 2
+    x_end = x_start + line_length
+    if not soften:
+        return (
+            f'<line x1="{x_start}" y1="{y}" x2="{x_end}" y2="{y}" '
+            f'stroke="{accent_hex}" stroke-width="{DIVIDER_THICKNESS}" />'
+        )
+    return (
+        f'<defs><filter id="divider-blur" x="-50%" y="-200%" width="200%" height="500%">'
+        f'<feGaussianBlur stdDeviation="{DIVIDER_BLUR_RADIUS}" /></filter></defs>'
+        f'<line x1="{x_start}" y1="{y}" x2="{x_end}" y2="{y}" stroke="{accent_hex}" '
+        f'stroke-width="{DIVIDER_THICKNESS}" stroke-opacity="{DIVIDER_SOFT_ALPHA_RATIO}" '
+        f'filter="url(#divider-blur)" />'
     )
