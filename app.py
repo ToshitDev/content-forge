@@ -21,9 +21,9 @@ from src.agents.poster import PosterAgent
 from src.agents.style import StyleAgent
 from src.agents.suggest import SuggestAgent
 from src.agents.voice import VoiceAgent, estimate_cost
+from src.graph import run_graph_pipeline as run_pipeline
 from src.logging_config import configure_logging
 from src.models import PosterOutput, StyleOutput, SuggestOutput
-from src.pipeline import run_pipeline
 from src.poster_render import (
     ANTON_FONT_PATH,
     BALOO2_FONT_PATH,
