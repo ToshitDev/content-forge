@@ -32,3 +32,6 @@ history.db
 
 # OS
 .DS_Store
+
+# Local vector store for uploaded reference documents (src/rag/store.py)
+rag_store/

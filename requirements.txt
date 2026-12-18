@@ -9,3 +9,7 @@ numpy
 langgraph>=0.2.0
 langchain-core>=0.3.0
 langchain-anthropic>=0.3.0
+chromadb
+langchain-text-splitters
+# chromadb's default embedder (used by src/rag) calls an API that tokenizers 1.0 removed
+tokenizers<1.0

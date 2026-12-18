@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+import tempfile
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -39,6 +40,7 @@ from src.poster_render import (
     render_poster,
     render_poster_variants,
 )
+from src.rag import ingest_file
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -551,7 +553,12 @@ def run_with_progress(profile: dict, research_material: str, use_cache: bool) ->
 
         try:
             outputs = run_pipeline(
-                profile, research_material, on_progress=on_progress, use_cache=use_cache
+                profile,
+                research_material,
+                on_progress=on_progress,
+                use_cache=use_cache,
+                # Set by render_reference_documents once documents are indexed.
+                rag_collection=st.session_state.get("rag_collection"),
             )
         except RuntimeError as error:
             status.update(label="Pipeline failed", state="error")
@@ -560,6 +567,77 @@ def run_with_progress(profile: dict, research_material: str, use_cache: bool) ->
 
         status.update(label="Pipeline complete", state="complete")
         return outputs
+
+
+# ChromaDB's rule for collection names: 3-512 characters, letters/digits/._-,
+# starting and ending with a letter or digit. Checked here so a typo gets a
+# clear message instead of a database error.
+COLLECTION_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,510}[A-Za-z0-9]")
+
+
+def index_uploaded_files(files, collection_name: str) -> int:
+    """Index each uploaded file into the collection; return the total chunk count.
+
+    A file that can't be read gets its own error message and is skipped,
+    so one bad upload doesn't stop the others.
+    """
+    total = 0
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for uploaded in files:
+            # ingest_file works from a path, and uses the filename as the
+            # source name — so keep the original name inside a temp dir.
+            path = Path(tmp_dir) / Path(uploaded.name).name
+            path.write_bytes(uploaded.getvalue())
+            try:
+                chunks = ingest_file(str(path), collection_name)
+            except (ValueError, OSError, RuntimeError) as error:
+                st.error(f"Could not index {uploaded.name}: {error}")
+                continue
+            if chunks == 0:
+                # e.g. a scanned PDF, which has images but no text layer.
+                st.warning(f"{uploaded.name}: no text found, nothing indexed.")
+            else:
+                st.success(f"{uploaded.name}: indexed {chunks} chunks.")
+            total += chunks
+    return total
+
+
+def render_reference_documents() -> None:
+    """Sidebar panel: upload reference documents for the Research agent (RAG).
+
+    Once at least one chunk is indexed, the collection name is kept in
+    st.session_state["rag_collection"] and run_with_progress passes it to
+    the pipeline. Until then nothing is passed, so runs are unchanged.
+    """
+    with st.sidebar.expander("Reference Documents (RAG)"):
+        st.caption(
+            "Upload notes, guides or research. The Research agent searches "
+            "them for passages relevant to your niche and audience."
+        )
+        files = st.file_uploader(
+            "Documents", type=["txt", "md", "pdf"], accept_multiple_files=True
+        )
+        collection_name = st.text_input("Collection name", value="default")
+
+        if st.button("Upload & Index"):
+            if not files:
+                st.warning("Choose at least one file first.")
+            elif not COLLECTION_NAME_PATTERN.fullmatch(collection_name):
+                st.error(
+                    "Collection name must be 3+ characters: letters, digits, "
+                    "'.', '_' or '-', starting and ending with a letter or digit."
+                )
+            else:
+                # The first call loads the embedding model, which takes a few
+                # seconds (and a one-time ~80MB download).
+                with st.spinner("Embedding and indexing..."):
+                    total = index_uploaded_files(files, collection_name)
+                if total:
+                    st.session_state["rag_collection"] = collection_name
+                    st.success(f"Indexed {total} chunks into '{collection_name}'.")
+
+        if "rag_collection" in st.session_state:
+            st.info(f"Research will use collection: {st.session_state['rag_collection']}")
 
 
 def render_verdict(growth) -> None:
@@ -747,6 +825,7 @@ def main() -> None:
     the pipeline tab too — see render_poster_studio_tab's docstring).
     """
     render_header()
+    render_reference_documents()
     content_tab, poster_tab = st.tabs(["Content Pipeline", "Poster Studio"])
 
     with content_tab:

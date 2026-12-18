@@ -35,6 +35,7 @@ from src.agents.base import (
 from src.graph.state import PipelineState
 from src.models import GrowthReview, HookOutput, ResearchOutput, ScriptOutput, VisualOutput
 from src.pipeline import _format_visual_plan
+from src.rag import retrieve
 
 load_dotenv()  # ChatAnthropic reads ANTHROPIC_API_KEY from the environment
 
@@ -165,15 +166,50 @@ def _run_agent_step(
         raise RuntimeError(f"{template_name} agent failed: {exc}") from exc
 
 
+def _with_reference_context(state: PipelineState) -> str:
+    """Return the research material, with retrieved document chunks prepended.
+
+    Returns the material unchanged if no collection was chosen or nothing
+    was found, so runs without uploaded documents behave exactly as before.
+    The user's own material stays in the prompt, under its own label, so
+    the model doesn't mistake reference documents for audience comments.
+
+    Raises:
+        RuntimeError: If retrieval fails (the app only catches RuntimeError).
+    """
+    material = state["research_material"]
+    collection = state.get("rag_collection")
+    if not collection:
+        return material
+
+    profile = state["profile"]
+    try:
+        chunks = retrieve(f"{profile['niche']} {profile['audience']}", collection)
+    except Exception as exc:
+        logger.error("RAG retrieval failed: %s", exc)
+        raise RuntimeError(f"Reference document retrieval failed: {exc}") from exc
+    if not chunks:
+        return material
+
+    logger.info("Retrieved %d reference chunks from '%s'", len(chunks), collection)
+    # Attribution lets the Research agent tell which document each passage is from.
+    context = "\n\n".join(f"[From {chunk['source']}] {chunk['text']}" for chunk in chunks)
+    return (
+        f"Reference context from uploaded documents:\n{context}\n\n"
+        f"Audience material:\n{material}"
+    )
+
+
 def research_node(state: PipelineState) -> dict:
     """Turn the raw audience material into ideas and pick one."""
     profile = state["profile"]
+    research_material = _with_reference_context(state)
     result = _run_agent_step("research", {
         "niche": profile["niche"],
         "audience": profile["audience"],
         "platform": profile["platform"],
         "brand_voice": profile["brand_voice"],
-        "research_material": state["research_material"],
+        "research_material": research_material,
     }, ResearchOutput, state["use_cache"])
 
     best = result.top_picks[0] if result.top_picks else result.ideas[0]

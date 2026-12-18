@@ -129,3 +129,59 @@ def test_truncated_reply_raises(llm):
 
     with pytest.raises(RuntimeError, match="truncated"):
         pipeline.run_graph_pipeline(PROFILE, "material")
+
+
+# --- RAG context in the Research prompt ---------------------------------------
+
+
+def _research_prompt(llm):
+    return next(prompt for agent, prompt in llm.calls if agent == "research")
+
+
+def test_research_prompt_gets_retrieved_chunks_before_the_user_material(llm, monkeypatch):
+    queries = []
+
+    def fake_retrieve(query, collection):
+        queries.append((query, collection))
+        return [
+            {"text": "chunk one", "source": "brand_guide.pdf", "chunk_index": 0},
+            {"text": "chunk two", "source": "competitor_analysis.md", "chunk_index": 3},
+        ]
+
+    monkeypatch.setattr(nodes, "retrieve", fake_retrieve)
+
+    pipeline.run_graph_pipeline(PROFILE, "my audience comments", rag_collection="docs")
+
+    prompt = _research_prompt(llm)
+    assert queries == [("n a", "docs")]  # niche + audience
+    assert (
+        "Reference context from uploaded documents:\n"
+        "[From brand_guide.pdf] chunk one\n\n"
+        "[From competitor_analysis.md] chunk two"
+    ) in prompt
+    assert prompt.index("chunk two") < prompt.index("my audience comments")
+    assert "Audience material:\nmy audience comments" in prompt
+
+
+@pytest.mark.parametrize("retrieved", [[], None])
+def test_research_prompt_unchanged_without_documents(llm, monkeypatch, retrieved):
+    """No collection, or a collection with no matches, leaves the prompt as before."""
+    monkeypatch.setattr(nodes, "retrieve", lambda query, collection: retrieved or [])
+
+    pipeline.run_graph_pipeline(
+        PROFILE, "my audience comments", rag_collection="docs" if retrieved == [] else None
+    )
+
+    prompt = _research_prompt(llm)
+    assert "Reference context" not in prompt
+    assert "my audience comments" in prompt
+
+
+def test_retrieval_failure_is_reported_as_runtime_error(llm, monkeypatch):
+    def broken(query, collection):
+        raise OSError("model download failed")
+
+    monkeypatch.setattr(nodes, "retrieve", broken)
+
+    with pytest.raises(RuntimeError, match="retrieval failed"):
+        pipeline.run_graph_pipeline(PROFILE, "material", rag_collection="docs")

@@ -122,12 +122,14 @@ def run_graph_pipeline(
     research_material: str,
     on_progress: ProgressCallback | None = None,
     use_cache: bool = True,
+    rag_collection: str | None = None,
 ) -> dict[str, Any]:
     """Run the LangGraph pipeline and save the result.
 
-    Same signature and return keys as src.pipeline.run_pipeline. The one
-    behavioral difference: a REWORK verdict reruns Hook through Growth once,
-    so on_progress reports steps 2-5 a second time.
+    Same return keys as src.pipeline.run_pipeline. Two differences: a REWORK
+    verdict reruns Hook through Growth once, so on_progress reports steps 2-5
+    a second time; and rag_collection (optional) names a collection of
+    uploaded documents whose relevant chunks Research gets as extra context.
 
     Raises:
         RuntimeError: If any agent fails.
@@ -141,6 +143,8 @@ def run_graph_pipeline(
         "rework_count": 0,
         "current_step": 0,
     }
+    if rag_collection:
+        initial_state["rag_collection"] = rag_collection
     final_state = _stream_graph(initial_state, on_progress)
 
     outputs: dict[str, Any] = {
@@ -170,8 +174,9 @@ async def run_graph_pipeline_async(
     research_material: str,
     on_progress: ProgressCallback | None = None,
     use_cache: bool = True,
+    rag_collection: str | None = None,
 ) -> dict[str, Any]:
     """Run run_graph_pipeline in a worker thread so the event loop isn't blocked."""
     return await asyncio.to_thread(
-        run_graph_pipeline, profile, research_material, on_progress, use_cache
+        run_graph_pipeline, profile, research_material, on_progress, use_cache, rag_collection
     )

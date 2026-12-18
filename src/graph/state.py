@@ -19,6 +19,7 @@ class PipelineState(TypedDict, total=False):
     profile: dict[str, str]
     research_material: str
     use_cache: bool
+    rag_collection: str  # optional: collection of uploaded docs to retrieve from
 
     # --- Agent outputs (set by their respective nodes) ---
     research: ResearchOutput
