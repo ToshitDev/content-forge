@@ -2,14 +2,15 @@
 
 ![CI](https://github.com/ToshitDev/content-forge/actions/workflows/ci.yml/badge.svg)
 
-A 5-agent LLM pipeline that turns real audience input into a ready-to-post piece
-of social media content, and scores its own output for quality before you publish.
+A multi-agent LLM pipeline orchestrated with LangGraph that turns real audience
+input into a ready-to-post piece of social media content, and scores its own
+output for quality before you publish.
 
-Built on the Anthropic API (`claude-haiku-4-5`) with a Streamlit front end.
+Built on the Anthropic API (`claude-haiku-4-5`), LangGraph, and a Streamlit front end.
 
 ![ContentForge in action](docs/contentforge-hero.png)
 
-## The problem
+## Why agents, not one prompt
 
 Making good short-form content is not one task, it's five: figuring out what's
 actually worth saying, finding an angle that stops the scroll, writing the thing,
@@ -24,28 +25,44 @@ One rule holds the whole thing together: the system never invents audience data.
 You paste real comments, DMs, or competitor posts, and every agent works from
 that. Human truth in, machine craft applied, human judgment at the end.
 
-If you're not sure what to paste, there's a "Suggest example comments" button
-that generates a few illustrative examples based on your niche, clearly
-labeled as AI-generated, not real data, to help you see the shape of a good
-input before you replace it with the real thing.
+## Architecture
 
-## The pipeline
+The pipeline is a LangGraph `StateGraph`: five agent nodes that read from and
+write to one shared state, plus a conditional edge after Growth.
 
 ```
-real audience input -> Research -> Hook -> Script -> Visual -> Growth -> scored content
+START
+  |
+  v
+Research -> Hook -> Script -> Visual -> Growth
+              ^                           |
+              |                  (conditional edge)
+              |                           |
+              +------ REWORK (once) ------+
+                                          |
+                           POST / SKIP -> END
 ```
-
-| # | Agent | Job | Consumes | Produces |
-|---|-----------|--------------------------------------------------------------|--------------------|-------------------|
-| 1 | Research  | Extract pain points and angles from real audience material    | audience material  | research brief    |
-| 2 | Hook      | Generate and rank opening lines that earn the first 3 seconds | research brief     | ranked hooks      |
-| 3 | Script    | Write the full post/script around the winning hook            | brief + hook       | script            |
-| 4 | Visual    | Specify shots, captions, on-screen text, and pacing           | script             | visual plan       |
-| 5 | Growth    | Score the result and suggest concrete improvements            | everything upstream| quality score     |
 
 Every agent returns **structured JSON**, so each stage is inspectable on its own.
 You can see exactly where a weak post went wrong instead of re-rolling the whole
 thing.
+
+### Key design decisions
+
+- **Conditional edge for the rework loop.** After Growth, a routing function
+  reads the verdict. POST or SKIP ends the run; REWORK sends the post back to
+  Hook, at most once, so the loop can't run away.
+- **Typed state.** `PipelineState` is a `TypedDict` in `src/graph/state.py`.
+  Each node returns only the keys it sets and LangGraph merges them in, so
+  what every node reads and writes is explicit.
+- **Checkpointing.** The graph is compiled with `MemorySaver`, so each run
+  keeps a checkpoint after every node. It lives in memory only, for the length
+  of one run, and is not persisted between runs.
+- **Shared rate limiter.** Every node's API call goes through one token-bucket
+  limiter, guarded by a lock so concurrent runs share it safely.
+- **Content-addressed cache.** Responses are cached by the SHA-256 of the exact
+  filled prompt, and a reply is cached only after it parses. A rework would
+  just get the rejected hook back, so the reworked Hook call skips the cache.
 
 ![Frame-by-frame visual plan from the Visual agent](docs/contentforge-plan.png)
 
@@ -59,7 +76,8 @@ see whether the score moves.
 
 It also has teeth. On its very first full run, the Growth agent scored the
 pipeline's own output and refused to approve it: final call REWORK, with specific
-notes on the CTA. The quality gate actually gates.
+notes on the CTA. The quality gate actually gates, and a REWORK verdict now sends the post back
+through Hook, Script, Visual, and Growth once.
 
 ## Concurrency
 
@@ -70,6 +88,9 @@ law: you can't speed up work that has to happen in order).
 The real opportunity is running multiple independent pipeline runs at once.
 Benchmarked 3 separate jobs: 130.0s running one after another, 51.4s running
 concurrently with asyncio.gather. 2.53x speedup.
+
+Caching helps the other way: average latency was 47.18s uncached vs 0.99s
+cached, about 47x faster on a cache hit, measured from the history database.
 
 ## Reliability
 
@@ -88,8 +109,7 @@ pandas script (scripts/analyze_history.py) reads it back for real analysis.
 
 Ran 5 varied pipeline calls across different niches. Average scores: clarity
 7.8, retention 7.0, save potential 8.0, shareability 6.4, audience fit 9.0,
-CTA strength 6.6. Average latency: 47.18s uncached vs 0.99s cached, about
-47x faster on a cache hit, measured from the database.
+CTA strength 6.6.
 
 ![Score trends](docs/score_trends.png)
 
@@ -101,8 +121,12 @@ Dockerfile, docker-compose.yml   Container build + run
 src/
   agents/                 One module per agent, all inheriting a shared BaseAgent
   prompts/                Prompt templates as .txt files, never inlined in code
+  graph/                  LangGraph orchestration (the pipeline the app runs)
+    state.py                Typed PipelineState shared by every node
+    nodes.py                One node per agent: fill prompt, call model, parse JSON
+    pipeline.py             StateGraph wiring, rework edge, progress, saves every run
   models.py                Dataclasses for each agent's output
-  pipeline.py               Chains the five agents, saves every run
+  pipeline.py               Legacy sequential pipeline (fallback)
   cache.py                  Content-addressed response cache
   rate_limiter.py           Token-bucket rate limiter for API calls
   logging_config.py         Console + rotating file log setup
@@ -146,15 +170,6 @@ For linting/type-checking/tests, install `requirements-dev.txt` instead (it
 pulls in `requirements.txt` too); for `scripts/analyze_history.py`, install
 `requirements-analysis.txt`.
 
-## Status
-
-v1.0.0 shipped and containerized. Actively extending into full production:
-style extraction, voiceover, posters, and video assembly are next.
-
-## Full run
-
-![Full run, input to visual plan](docs/contentforge-spread.png)
-
 ## Roadmap
 
 - [x] Phase 1: Setup, repo, prompt templates, API working
@@ -170,13 +185,8 @@ style extraction, voiceover, posters, and video assembly are next.
 - [x] Phase 11: Docker + final docs, then v1.0.0
 - [x] Phase 12: Style extraction from a reference image or PDF into a shared style kit
 - [x] Phase 13: Face/no-face toggle + AI voiceover (cloned or generic voice)
-- [ ] Phase 14: Poster generator using the shared style kit
-- [ ] Phase 15: Video editor foundation, FFmpeg assembly with a background job queue
-- [ ] Phase 16: Video editor, real footage assembly synced to voice and timing
-- [ ] Phase 17: Quality gates for posters, voice, and video, then v2.0.0
+- [x] Phase 14: Poster generator using the shared style kit
+- [x] Phase 15: LangGraph orchestration — migrate pipeline to a StateGraph with conditional rework edges and checkpointing
+- [ ] Phase 16: RAG layer — upload reference docs, chunk + embed with sentence-transformers, store in ChromaDB, retrieve context before Research runs
 
-Building this in phases and committing as I go, so the history shows how it
-actually came together. The plan grew mid-project once the basics worked. The
-later phases harden it into something closer to production software. Phase 11
-shipped v1.0.0; phases 12 onward extend it from a content planning tool into a
-full production pipeline with style, voice, posters, and assembled video.
+![Full run, input to visual plan](docs/contentforge-spread.png)
