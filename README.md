@@ -187,6 +187,6 @@ pulls in `requirements.txt` too); for `scripts/analyze_history.py`, install
 - [x] Phase 13: Face/no-face toggle + AI voiceover (cloned or generic voice)
 - [x] Phase 14: Poster generator using the shared style kit
 - [x] Phase 15: LangGraph orchestration — migrate pipeline to a StateGraph with conditional rework edges and checkpointing
-- [ ] Phase 16: RAG layer — upload reference docs, chunk + embed with sentence-transformers, store in ChromaDB, retrieve context before Research runs
+- [x] Phase 16: RAG layer — upload reference docs, chunk + embed with sentence-transformers, store in ChromaDB, retrieve context before Research runs
 
 ![Full run, input to visual plan](docs/contentforge-spread.png)

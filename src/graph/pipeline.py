@@ -15,7 +15,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -84,7 +84,7 @@ def _save_run(
     profile: dict[str, str], research_material: str, outputs: dict[str, Any]
 ) -> Path:
     """Save a run as JSON to examples/, in the same shape src/pipeline.py uses."""
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     unique_id = uuid.uuid4().hex[:8]
     record = {
         "timestamp": timestamp,

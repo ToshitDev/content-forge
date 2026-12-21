@@ -7,7 +7,7 @@ a database is exactly built for. See scripts/analyze_history.py.
 """
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -161,4 +161,4 @@ def log_run(
 
 def _now_iso() -> str:
     """Current UTC time as an ISO-8601 string, for the timestamp column."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()

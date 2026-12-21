@@ -7,7 +7,7 @@ fresh API call.
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
@@ -34,7 +34,7 @@ def set(key: str, value: str) -> None:
         "text": value,
         # Purely for future debugging (e.g. "how stale is this entry?") —
         # nothing reads this field back yet.
-        "cached_at": datetime.now(timezone.utc).isoformat(),
+        "cached_at": datetime.now(UTC).isoformat(),
     }
     path = CACHE_DIR / f"{key}.json"
     path.write_text(json.dumps(record, indent=2))
