@@ -47,6 +47,8 @@ Every agent returns **structured JSON**, so each stage is inspectable on its own
 You can see exactly where a weak post went wrong instead of re-rolling the whole
 thing.
 
+![Frame-by-frame visual plan from the Visual agent](docs/contentforge-plan.png)
+
 ### Key design decisions
 
 - **Conditional edge for the rework loop.** After Growth, a routing function
@@ -64,7 +66,14 @@ thing.
   filled prompt, and a reply is cached only after it parses. A rework would
   just get the rejected hook back, so the reworked Hook call skips the cache.
 
-![Frame-by-frame visual plan from the Visual agent](docs/contentforge-plan.png)
+### RAG layer
+
+When you upload reference documents (.txt, .md, .pdf) through the sidebar,
+they are split into overlapping chunks, embedded with ChromaDB's built-in
+embedder, and stored in a local collection. Before the Research node runs,
+the retriever pulls the five closest chunks and prepends them to the prompt,
+so the pipeline's output is grounded in your actual source material rather
+than the model's general knowledge.
 
 ## Quality scoring
 
@@ -125,6 +134,10 @@ src/
     state.py                Typed PipelineState shared by every node
     nodes.py                One node per agent: fill prompt, call model, parse JSON
     pipeline.py             StateGraph wiring, rework edge, progress, saves every run
+  rag/                    Document chunking, ChromaDB storage and retrieval
+    ingest.py               Split uploaded docs into overlapping chunks
+    store.py                ChromaDB collection management
+    retrieve.py             Query stored chunks for relevant context
   models.py                Dataclasses for each agent's output
   pipeline.py               Legacy sequential pipeline (fallback)
   cache.py                  Content-addressed response cache
